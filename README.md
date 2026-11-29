@@ -7,9 +7,11 @@ Play logic puzzles in a React browser UI backed by the Python Game Engine, CNF e
 From the repository root, with Python 3.11 or newer:
 
 ```powershell
-python -m pip install -e '.[dev]'
+python -m pip install -r requirements.txt
 python main.py --open
 ```
+
+Alternatively, install in editable mode with `python -m pip install -e '.[dev]'`.
 
 The default address is http://127.0.0.1:8000. Use `--port 8765` to change it and `--timeout 10` to set the proof time budget per command. The current React page loads React and Babel from a CDN, so browser startup needs internet access.
 

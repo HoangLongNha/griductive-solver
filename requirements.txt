@@ -1,0 +1,4 @@
+# Runtime uses Python 3.11+ standard library; jsonschema provides JSON Schema
+# validation (with a built-in stdlib fallback) and pytest runs the test suite.
+jsonschema>=4.20,<5
+pytest>=8,<10
