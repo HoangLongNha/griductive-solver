@@ -1,7 +1,7 @@
-# CONTRACTS.md — Griductive Solver v0.1
+# CONTRACTS.md — Griductive Solver v1.0
 
-**Status: proposed contract, requires approval by all five roles at G0 (D1–D2).**
-Grounding: CSC14003 AI Project 2, pages 2–8. Technology and interfaces below are team design decisions, not literal API prescriptions from the assignment.
+**Status: finalized contract (aligned with release v1.0.0).**
+Grounding: CSC14003 AI Project 2, pages 2–8. Technology and interfaces below document the team's ratified architecture and APIs for the final v1.0.0 submission.
 
 ## 0. Architecture / privacy boundary
 
@@ -105,6 +105,8 @@ def var_to_cell(var: Var, size: int) -> CellId: ...
 
 For a board of size N, `var = (row - 1) * N + column`, with rows and columns numbered from 1. A 3x3 board maps A1=1, B1=2, C1=3, A2=4 through C3=9. Helpers support integer sizes 1..26 with single uppercase column letters. Invalid sizes, coordinates, and non-primary variable IDs raise `ValueError`; auxiliary IDs have no board cell.
 
+*Runtime schema note (`v1.0.0`):* While `models.py` keeps the baseline frozen `Region` and `Clue` dataclasses above, `logic/regions.py`, `logic/extensions.py`, `game/loader.py`, and `schemas/puzzle.schema.json` additionally support extended spatial region types (`above`, `below`, `left_of`, `right_of`, `corners`, `edges`, `boundary`, `between`, `common_neighbors`, `intersection`), the third extension kind `CONNECTED`, and optional target `status` (`CRIMINAL` / `INNOCENT`) on counting/parity/connected clues.
+
 ## 2. Game Engine API (VT1)
 
 ```python
@@ -116,11 +118,12 @@ class GameSession:
     def snapshot(self) -> PublicState: ...
     def submit_verdict(self, cell: CellId, status: Status) -> SubmitResult: ...
     def restart(self) -> PublicState: ...
+    def fork(self, oracle: VerdictOracle) -> "GameSession": ...
 
 def load_puzzle(path: str) -> "Puzzle": ...
 ```
 
-`load_puzzle`: check JSON Schema + runtime semantic validation from `PUZZLE_SCHEMA.md`. Invalid clue/region -> `PuzzleValidationError`. `GameSession.submit_verdict` snapshots KB, calls oracle, rejects UNKNOWN as NOT_PROVABLE; opposite entailed -> CONTRADICTED; INCONSISTENT -> INCONSISTENT; accepted -> reveal card/status/clue. If a proved claim differs from the hidden solution, raise `PuzzleIntegrityError` without revealing. Never consult hidden truth to decide whether a claim is **provable**. Revealed statuses/clues are always true regardless of the owner's status.
+`load_puzzle`: check JSON Schema + runtime semantic validation from `PUZZLE_SCHEMA.md`. Invalid clue/region -> `PuzzleValidationError`. `GameSession.submit_verdict` snapshots KB, calls oracle, rejects UNKNOWN as NOT_PROVABLE; opposite entailed -> CONTRADICTED; INCONSISTENT -> INCONSISTENT; accepted -> reveal card/status/clue. All outcomes populate descriptive feedback in `SubmitResult.message`. `GameSession.fork` clones the mutable revealed set while keeping the immutable private `Puzzle` shared internally so concurrent web operations cannot leak or race. If a proved claim differs from the hidden solution, raise `PuzzleIntegrityError` without revealing. Never consult hidden truth to decide whether a claim is **provable**. Revealed statuses/clues are always true regardless of the owner's status.
 
 ## 3. Logic & CNF encoder (VT2)
 
@@ -131,18 +134,24 @@ def encode_kb(public: PublicState) -> CNF: ...
 def encode_full_clues(puzzle: "Puzzle") -> CNF: ...  # validation/uniqueness only; NEVER called from agent
 ```
 
-`encode_kb` reads revealed clues and known statuses ONLY, adds `[v]` or `[-v]` clauses for each known verdict, and allocates auxiliary variables deterministically. Supports 6 core clue types and 2 team-chosen extensions PARITY/COMPOUND. `evaluate_clue` must NOT call `encode_kb`, DPLL or solver. Semantic equivalence: for each primary assignment A, A satisfies clue iff there EXISTS an extension of auxiliary values satisfying encoding.
+`encode_kb` reads revealed clues and known statuses ONLY, adds `[v]` or `[-v]` clauses for each known verdict, and allocates auxiliary variables deterministically. Supports 6 core clue types, 3 extensions (`PARITY`, `COMPOUND`, `CONNECTED`), optional target `status`, and all core/spatial region types. `evaluate_clue` must NOT call `encode_kb`, DPLL or solver. Semantic equivalence: for each primary assignment A, A satisfies clue iff there EXISTS an extension of auxiliary values satisfying encoding.
 
-Recommended direct counting CNF for small regions:
-- AT_MOST k: for every (k+1)-subset of region add disjunction of negated variables;
-- AT_LEAST k: for every (n-k+1)-subset add disjunction of positive variables;
-- EXACTLY k = both.
-Boundary cases k=0, k=n, empty clause and no clause must be treated correctly. For larger parity/compound, use correct Tseitin auxiliary variables or direct truth-table exclusion; validate on small boards. Count clauses, primary and auxiliary variables.
+Canonical direct CNF without auxiliary variables is used up to `DIRECT_CLAUSE_LIMIT = 256` clauses (`comb(n, k+1) <= 256` for counting; `2^(n-1) <= 256` for `PARITY`; `2^n <= 256` for `CONNECTED`):
+- AT_MOST k: for every (k+1)-subset of region add disjunction of negated literals;
+- AT_LEAST k: for every (n-k+1)-subset add disjunction of positive literals;
+- EXACTLY k = both;
+- COMPOUND: `(p1 AND ... AND pm) -> q` encodes as a single clause `(-p1 OR ... OR -pm OR q)` (0 auxiliary variables).
+When a region exceeds `DIRECT_CLAUSE_LIMIT = 256` clauses, the encoder falls back to deterministic `AuxPool` encodings: Sinz (2005) sequential counter for cardinality, Tseitin XOR chain for `PARITY`, and bounded reachability encoding for `CONNECTED`. Boundary cases k=0, k=n, empty clause and tautologies are handled explicitly. Count clauses, primary and auxiliary variables.
 
 ## 4. DPLL SAT solver (VT3)
 
 ```python
-def solve(cnf: CNF, assumptions: tuple[int, ...] = ()) -> SATResult: ...
+def solve(
+    cnf: CNF,
+    assumptions: tuple[int, ...] | Sequence[int] = (),
+    *,
+    timeout_s: float | None = None,
+) -> SATResult: ...
 ```
 
 No external SAT solving library for main algorithm. Must perform unit propagation to fixpoint, conflict detection, deterministic variable selection (e.g. smallest unassigned ID), recursive branching, backtracking. Return complete model when SAT, UNSAT otherwise. Count decisions, propagations and backtracks with documented definitions, measure wall clock with `perf_counter()`. Temporary assumptions must not mutate input CNF. If an assumption contradicts another or an existing unit clause => UNSAT.
@@ -158,31 +167,48 @@ class PublicGamePort(Protocol):
 
 def classify(public: PublicState, encoder, solver) -> dict[CellId, Inference]: ...
 def next_forced_verdict(public: PublicState, encoder, solver) -> tuple[CellId, Status] | None: ...
-def auto_solve(game: PublicGamePort, encoder, solver) -> "DeductionTrace": ...
+def auto_solve(
+    game: PublicGamePort,
+    encoder,
+    solver,
+    *,
+    on_step=None,
+    oracle_query_log: list["SATQuery"] | None = None,
+) -> "DeductionTrace": ...
+def get_hint(
+    public: PublicState,
+    encoder,
+    solver,
+    *,
+    query_log: list["SATQuery"] | None = None,
+) -> "HintResult": ...
 def check_unique_complete(puzzle: "Puzzle", encoder, solver) -> bool: ...  # validation scope only
 ```
 
-First test KB itself for SAT. If KB UNSAT => INCONSISTENT (for every unresolved cell); otherwise for each unresolved `Ci`, test `KB + (-Ci)` and `KB + (Ci)`:
+First test `KB` itself for SAT (`BASE_KB`). If `KB` UNSAT => `INCONSISTENT` (for every unresolved cell); otherwise `base_res.is_sat` is True with a complete model `M = base_res.assignment`. Mathematically, entailment checks both `KB + (-Ci)` and `KB + (+Ci)`:
 - UNSAT with `-Ci` => CRIMINAL,
 - UNSAT with `+Ci` => INNOCENT,
 - both SAT => UNKNOWN.
-Never reveal UNKNOWN. If >1 forced, choose first row-major. After accepted reveal, rebuild KB and repeat. Stop with SOLVED (all revealed), STUCK (no entailed step) or INCONSISTENT. DeductionTrace step: index, active clue IDs, temporary SAT assumptions/results, verdict, newly revealed clue ID, stats. The full-clue uniqueness check is separate from the public Agent, via an injected validation-only interface; block the first primary assignment with `(-v if true else v)` for each primary variable and test for a second model. Auxiliary variables do NOT appear in the blocking clause.
+In the optimized implementation (**Model Witness Reuse**), since `M` already proves one polarity is SAT, each unresolved `Ci` (variable `v`) only issues **one** refutation query for the opposite polarity of `M[v]` (falling back to testing `(-v)` first with UNSAT short-circuiting if a mock solver returns `assignment=None`). This preserves exact mathematical equivalence while roughly halving SAT calls.
 
-`classify` returns a result for every unresolved character. A hint may select one forced character but does not replace complete classification. Trace entries record actual assumptions and query results; an UNSAT core is not required.
+Never reveal UNKNOWN. In `auto_solve`, if >1 cell is forced, strictly choose first row-major (`select_forced_verdict`). After accepted reveal, rebuild KB and repeat. Stop with SOLVED (all revealed), STUCK (no entailed step) or INCONSISTENT. `DeductionTrace` step records: index, active clue IDs, CNF counts, actual SAT assumptions/results (including Engine `VERDICT_RECHECK` calls when `oracle_query_log` is provided), verdict, newly revealed clue ID, and aggregated stats. The full-clue uniqueness check is separate from the public Agent, via an injected validation-only interface; block the first primary assignment with `(-v if true else v)` for each primary variable and test for a second model. Auxiliary variables do NOT appear in the blocking clause.
+
+`classify` returns a result for every unresolved character. `DeductionTrace` entries do not require an UNSAT core. By contrast, `get_hint` runs a deletion-based Minimal Supporting Clues (MUS) search over revealed clues for forced cells, prefers the simplest forced cell (fewest supporting clues, breaking ties row-major), and populates both `supporting_clue_cells` / non-spoiler `clue_hint_message` (Stage 1) and `cell` / `status` / `message` (Stage 2).
 
 Full-clue uniqueness belongs in `validation/uniqueness.py`, separate from the public Agent. Unique full-clue solutions and a no-guess path from initial public knowledge are separate checks; uniqueness alone does not establish playability.
 
 ## 6. GUI & application controller (VT5 + VT1)
 
-```python
-class GameView(Protocol):
-    def render(self, public: PublicState) -> None: ...
-    def highlight_cells(self, cells: tuple[CellId, ...]) -> None: ...
-    def show_verdict_result(self, outcome: SubmitResult) -> None: ...
-    def show_trace(self, trace: "DeductionTrace") -> None: ...
+```text
+React Web UI (web/app.jsx)
+  -> HTTP JSON API (src/griductive/web/server.py)
+  -> SessionHost revision lock/fork (src/griductive/web/session.py)
+  -> WebController payload adapter (src/griductive/web/controller.py)
+  -> Controller timeout/proof orchestrator (src/griductive/game/controller.py)
+  -> GameSession (src/griductive/game/session.py)
 ```
 
-VT5 owns the React view. The browser receives JSON derived from `PublicState` and never reads puzzle files or hidden truths. The server-side Controller owns Load, Restart, Hint, single-step proof, Auto Solve and manual verdict dispatch. React calls the HTTP API asynchronously and renders public outcomes. Proof controls are disabled during work; Load and Restart remain available to supersede it. Hint returns a currently entailed cell and may reference only revealed clues.
+VT5 owns the React view. The browser receives JSON derived from `PublicState` and never reads puzzle files or hidden truths. The server-side Controller owns Load, Restart, Hint, single-step proof, Auto Solve and manual verdict dispatch. React calls the HTTP API asynchronously and renders public outcomes. Proof controls are disabled during work; Load and Restart remain available to supersede it. Hint returns a currently entailed cell (preferring minimal supporting clues), `clue_hint_message`, `supporting_clue_cells`, `relevant_clue_cell`, and `highlighted_cells`, referencing only revealed clues.
 
 The web server owns a revision for its local session. Proof commands fork the Engine's mutable reveal state and run outside the session lock; the immutable private Puzzle stays inside the Engine. Results commit only if their starting revision is still current. Load/Restart invalidate pending results, including when a load fails; a failed load preserves the published board. Competing mutations cannot both commit from the same revision. React also guards every response, error and busy-state update with a request generation so delayed responses cannot overwrite a newer reset or load.
 
@@ -202,12 +228,11 @@ Each SAT call carries a purpose: BASE_KB, CLASSIFY, VERDICT_RECHECK, HINT, UNIQU
 
 Only VT1 edits shared models and `CONTRACTS.md`; impacted roles approve contract changes. PR title `feat(module): short description (task-id)`. For task to be Xong: acceptance tests green, independent reviewer approves, PR merged into main, docs/report updated and downstream owners notified. Each role owns its files; shared source changes require owner review.
 
-## 9. Unresolved decisions requiring team approval
+## 9. Finalized design decisions (v1.0.0)
 
-- Whether to retain `COMPOUND` extension or choose a different second extension.
-- Exact policy for invalid puzzle vs a valid unique but no-next-move puzzle (suggest loader accepts diagnostic fixtures in test-only mode, while playable puzzles require uniqueness and no-guess progression).
-- Exact time-limit threshold for stress cases and UI cancellation semantics.
-- Whether to preserve deterministic canonical encoding without auxiliary variables for all small cardinalities (suggest yes).
-
-- Exact fields and types for ControllerPort, HintResult, SATQuery, DeductionStep, AppEvent and DeductionTrace, including event payloads and totals. Their draft signatures are not ratified API.
-- Policy for manual verdict/Hint during Auto Solve and the exception/result for invalid or already-revealed cells.
+- **Extensions & regions:** Retained `PARITY` and `COMPOUND`, added `CONNECTED` (total 3 extensions), optional target `status` on counting/parity/connected clues, and spatial region types (`above`, `below`, `left_of`, `right_of`, `corners`, `edges`, `boundary`, `between`, `common_neighbors`, `intersection`).
+- **Diagnostic vs playable puzzles:** `load_puzzle` rejects inconsistent puzzles with `PuzzleValidationError`; valid unique puzzles lacking a no-guess path from initial clues (`ambiguous_3x3`, `stuck_4x4`) are marked under category `diagnostic` to demonstrate `STUCK`, while all playable `[345]x[345]` puzzles pass both full-clue uniqueness and `auto_solve` -> `SOLVED`.
+- **Timeouts & cancellation semantics:** Default proof budget is `10s` per command (`main.py --timeout`). Exceeding the deadline raises `SolverTimeout` -> HTTP `504 TIMEOUT` while preserving the published board and ledger. Load/Restart bump `SessionHost` revision and cause any superseded in-flight worker to fail with `StaleOperation` -> HTTP `409 STALE_RESULT`.
+- **CNF encoding thresholds:** Direct combinatorial/truth-table encoding without auxiliary variables is preserved up to `DIRECT_CLAUSE_LIMIT = 256` clauses; larger regions automatically switch to `AuxPool`-based Sinz sequential counters, Tseitin XOR chains, or reachability encodings.
+- **Finalized audit & hint contracts:** Immutable schemas implemented in `griductive.agent` (`SATQuery`, `CNFMetrics`, `AggregatedSATStats`, `DeductionStep`, `DeductionTrace`, `HintResult`, `HintOutcome`) and `griductive.game.controller` (`VerdictTrace`). `WebController.get_hint` exposes both `clue_hint_message` / `supporting_clue_cells` (Stage 1) and `cell` / `suggested_verdict` / `message` (Stage 2).
+- **Invalid/already-revealed submissions:** `GameSession.submit_verdict` raises `ValueError` (mapped to HTTP `400 Bad Request`) and leaves session state unchanged. During queued/in-flight proof commands, UI proof buttons disable and server-side revision checks discard stale work.

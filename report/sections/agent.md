@@ -25,9 +25,9 @@ Một lỗi phổ biến của người mới bắt đầu là: giải $KB$, nh�
 
 ---
 
-### 1.2 Bảng phân loại 4 trạng thái (`Inference`)
+### 1.2 Bảng phân loại 4 trạng thái (`Inference`) — Định nghĩa toán học
 
-Với mỗi ô chưa mở $X$ (tương ứng biến mệnh đề chính $v = \text{cell\_to\_var}(X, N)$), hệ thống kiểm tra tính thỏa mãn của hai giả thiết bằng cơ chế assumption của solver:
+Về mặt định nghĩa lý thuyết (trước khi áp dụng tối ưu ở Mục 1.3), với mỗi ô chưa mở $X$ (tương ứng biến mệnh đề chính $v = \text{cell\_to\_var}(X, N)$), hệ thống xét tính thỏa mãn của hai giả thiết:
 1. Giả thiết phủ định: $KB \land (\neg v)$
 2. Giả thiết khẳng định: $KB \land (+v)$
 
@@ -39,6 +39,8 @@ Bảng chân trị phân loại được thiết lập như sau:
 | **SAT** | **UNSAT** | $KB \models \neg C_X$ | `INNOCENT` | Có thể chọn nộp phán đoán |
 | **SAT** | **SAT** | $KB \not\models C_X \land KB \not\models \neg C_X$ | `UNKNOWN` | Chưa đủ dữ kiện, **không đoán bừa** |
 | **UNSAT** | **UNSAT** | $KB$ tự mâu thuẫn | `INCONSISTENT` | Dừng an toàn, báo lỗi dữ liệu |
+
+> *Lưu ý cài đặt thực tế:* Thay vì chạy cả hai chiều trên mọi ô như bảng định nghĩa trên, code thực tế thực hiện quy trình tối ưu ở Mục 1.3 (kiểm `BASE_KB` trước để bắt `INCONSISTENT`, rồi dùng witness `M[v]` để chỉ cần gọi **1 truy vấn/ô** nhưng vẫn cho ra kết quả tương đương 100%).
 
 ---
 
@@ -57,7 +59,7 @@ if not base_res.is_sat:
    - Nếu `M[v] == True`, ta đã có sẵn bằng chứng $KB \land (+v)$ là **SAT**! Do đó **chỉ cần hỏi 1 câu phản chứng $KB \land (\neg v)$**: nếu UNSAT $\implies$ `CRIMINAL`, nếu SAT $\implies$ `UNKNOWN`.
    - Nếu `M[v] == False`, ta đã có sẵn bằng chứng $KB \land (\neg v)$ là **SAT**! Do đó **chỉ cần hỏi 1 câu phản chứng $KB \land (+v)$**: nếu UNSAT $\implies$ `INNOCENT`, nếu SAT $\implies$ `UNKNOWN`.
    - *(Fallback nếu solver trả `assignment=None`: kiểm tra $(\neg v)$ trước và short-circuit ngay khi UNSAT mà không hỏi thêm $(+v)$).*
-   - Cơ chế này giảm tổng số lượt gọi SAT từ **104 xuống 60** trên bàn 3×3 (~42%) và từ **300 xuống 165** trên bàn 4×4 (~45%) mà vẫn bảo toàn tuyệt đối tính đúng đắn toán học.
+   - Cơ chế này giảm tổng số lượt gọi SAT từ **104 xuống 60** trên bàn 3×3 (~42%) và từ **300 xuống 165** trên các màn 4×4 mở sẵn 1 ô ban đầu như `chain_4x4_a.json` / `chain_4x4_b.json` (~45%) mà vẫn bảo toàn tuyệt đối tính đúng đắn toán học.
 
 ---
 
@@ -212,7 +214,7 @@ Hai công cụ này phục vụ hai mục đích hoàn toàn khác nhau trong ki
 
 Trong mã hóa CNF của VT2:
 - Các biến chính $1..N^2$ biểu diễn danh tính thực sự của nhân vật tại từng ô trên bàn cờ.
-- Các biến phụ ($> N^2$) sinh ra từ các bộ mã hóa phức tạp như đếm số lượng (Cardinality: `EXACTLY`, `AT_LEAST`, `AT_MOST`), tính chẵn lẻ (`PARITY`), hoặc điều kiện phức (`COMPOUND`).
+- Các biến phụ ($> N^2$) được `AuxPool` cấp phát khi một ràng buộc vượt ngưỡng `DIRECT_CLAUSE_LIMIT = 256` mệnh đề: cụ thể ở bộ đếm tuần tự Sinz cho **Cardinality** (`EXACTLY`, `AT_LEAST`, `AT_MOST`), chuỗi Tseitin XOR cho **`PARITY`** ($2^{n-1} > 256$), và mã hóa reachability cho **`CONNECTED`** ($2^n > 256$ — extension thứ 3 bổ sung ở bản hoàn thiện). Riêng **`COMPOUND`** ($(p_1 \land \dots \land p_m) \to q$) chỉ tạo đúng 1 mệnh đề $(\neg p_1 \lor \dots \lor \neg p_m \lor q)$ nên **không sinh biến phụ**. *(Lưu ý: trên bộ puzzle 3×3/4×4/5×5 nộp bài, mọi vùng đều dưới ngưỡng 256 nên các trường hợp có biến phụ được kiểm chứng qua test vùng lớn và unit test chuyên biệt.)*
 
 **Hậu quả nếu đưa biến phụ vào Blocking Clause:**
 - Một cấu hình bàn cờ duy nhất (ví dụ: $A1=\text{Criminal}, B1=\text{Innocent}, \dots$) có thể có **nhiều cách gán biến phụ hợp lệ khác nhau** bên trong mạng phân nhánh của bộ đếm cardinality/parity.
